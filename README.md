@@ -2,9 +2,14 @@
 
 一个可直接发布到 GitHub 的通用模板，用透明底分层素材和零依赖 Canvas 驱动实现轻量 2D 角色预览。仓库只包含 Skill、拆件提示词、通用 JS/CSS 驱动、示例 manifest 和离线调试台，不包含具体角色立绘或个人资料。
 
-## 适用边界
+## 适用边界与常见场景
 
-适合透明底的平面角色、表情切换、眼球跟随、简单呼吸、眨眼、口型和状态预览。它面向图层合成与调试，不提供完整 Live2D 参数变形、物理模拟、音频识别或模型训练管线。
+适合透明底的平面角色、表情切换、眼球跟随、简单呼吸、眨眼、口型和状态预览。典型用法包括：
+- **视频虚拟主持**：接入网页渲染管线（如 OpenFilm / Remotion），视线自动锁定画面重点卡片；
+- **轻量直播皮套**：浏览器打开离线页面挂进 OBS 浏览器源即可使用；
+- **AI 桌宠（桌面宠物）**：套入 Electron / Tauri 等透明无边框窗口，实现盯鼠标转眼、状态切换的轻量桌宠。
+
+它面向图层合成与调试，不提供商业 VTB 级别的完整 Live2D 网格参数变形、物理模拟或音频识别管线。
 
 ## 3 步快速上手
 
@@ -47,7 +52,9 @@ LICENSE                       MIT 协议
 
 ## 致谢
 
-感谢 [Misakago/langcore-live2d-studio](https://github.com/Misakago/langcore-live2d-studio) 提供 SVG 分层思路。
+- 特别感谢 B 站 UP 主 **@云诺羲**（[BV1j3krzNEUg](https://www.bilibili.com/video/BV1j3krzNEUg)）提供的 SVG 平替 Spine 提示词与骨骼思路；
+- 感谢 [Misakago/langcore-live2d-studio](https://github.com/Misakago/langcore-live2d-studio) 提供的 Nano Banana 3 多层拆件参考；
+- 感谢 B 站 UP 主 **@凡锐孚**（[BV1KNCYzcEuF](https://www.bilibili.com/video/BV1KNCYzcEuF)）与 **@UP进化论**（[BV1BynH65EzX](https://www.bilibili.com/video/BV1BynH65EzX)）的透明图层拆分与 SVG 分层灵感。
 
 ## 协议
 
