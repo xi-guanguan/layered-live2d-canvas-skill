@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Canvas 角色调试台</title>
+<style>
+.layered-rig { position: relative; width: 100%; aspect-ratio: 1; isolation: isolate; container-type: inline-size; }
+.layered-rig canvas { display: block; width: 100%; height: auto; }
+.layered-rig [hidden] { display: none; }
+.rig-effect { position: absolute; right: 13%; top: 15%; pointer-events: none; color: #9b4c23; font: bold 10cqw/1 system-ui, sans-serif; text-shadow: 0 0 .18em #fff2d7; }
+.rig-effect[data-fx="sweat"] { color: #386e98; }
+.rig-effect[data-fx="note"] { color: #3d7262; }
+
+* { box-sizing: border-box; }
+body { margin: 0; padding: 20px; color: #21363a; background: #eef4f2; font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 1040px; margin: auto; }
+h1 { margin: 0 0 14px; font-size: 24px; }
+.tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+button, select { padding: 6px 10px; font: inherit; color: inherit; border: 1px solid #97b8b1; border-radius: 6px; background: white; cursor: pointer; }
+button[aria-pressed="true"] { background: #c8ebe1; border-color: #44786d; }
+#single { display: grid; grid-template-columns: minmax(0, 1fr) minmax(200px, 280px); gap: 16px; }
+.stage, .tile canvas { background: repeating-conic-gradient(#dfeae6 0 25%, #f7fbfa 0 50%) 0 / 20px 20px; border-radius: 8px; }
+.stage { overflow: hidden; }
+fieldset { min-width: 0; border: 1px solid #b8ccc7; border-radius: 6px; }
+#layers { max-height: 420px; overflow: auto; display: flex; flex-direction: column; }
+#layers label { padding: 3px; overflow-wrap: anywhere; }
+#layers label[data-active="false"] { color: #536766; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
+.cards canvas { display: block; width: 100%; height: auto; }
+.tile { margin: 0; padding: 6px; border: 1px solid #b8ccc7; border-radius: 6px; overflow-wrap: anywhere; }
+.tile figcaption { text-align: center; font: 12px/1.5 ui-monospace, monospace; }
+[hidden] { display: none !important; }
+@media (max-width: 660px) { #single { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Canvas 角色调试台</h1>
+  <nav class="tools" aria-label="视图">
+    <button id="inspect" aria-pressed="true">单态预览</button>
+    <button id="overview" aria-pressed="false">14 态全览</button>
+  </nav>
+  <p id="status" role="status">正在载入图层…</p>
+  <section id="single">
+    <div>
+      <div class="tools">
+        <label>预设 <select id="preset"></select></label>
+        <label><input id="speaking" type="checkbox"> 口型</label>
+        <button id="blink">眨眼</button><button id="play">暂停</button>
+      </div>
+      <div class="stage">
+        <div id="rig" class="layered-rig">
+          <canvas aria-label="角色预览"></canvas><span class="rig-effect" aria-hidden="true" hidden></span>
+        </div>
+      </div>
+    </div>
+    <aside>
+      <fieldset>
+        <legend>图层</legend>
+        <label>单独查看 <select id="solo"><option value="">无</option></select></label>
+        <div id="layers"></div>
+      </fieldset>
+    </aside>
+    <div>
+      <button id="explode" aria-expanded="false" aria-controls="exploded">拆件爆炸视图</button>
+      <div id="exploded" class="cards" hidden></div>
+    </div>
+  </section>
+  <section id="grid" class="cards" aria-label="预设全览" hidden></section>
+</main>
+<!-- Embedded copy of driver/live2d_rig.js for file-based use. -->
+<script>
+/* Classic script for Canvas 2D. The host controls the animation clock. */
+window.LayeredRig = (() => {
+  const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+  const clamp = (value, min = 0, max = 1) => Math.max(min, Math.min(max, value));
+  function smooth(value) {
+    const p = clamp(value);
+    return p * p * (3 - 2 * p);
+  }
+  const blinkCurve = age => smooth(age / .075) * (1 - smooth((age - .11) / .125));
+
+  function mount(root, manifest, sources = {}) {
+    const {size, order, layers, rig} = manifest;
+    const canvas = root.querySelector('canvas');
+    const effect = root.querySelector('.rig-effect');
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const maskCanvas = document.createElement('canvas');
+    maskCanvas.width = maskCanvas.height = size;
+    const mask = maskCanvas.getContext('2d');
+    const images = new Map();
+    const ready = Promise.all(order.map(async key => {
+      let image = sources[key];
+      if (!image) {
+        image = new Image();
+        image.src = layers[key];
+      }
+      if (typeof image.decode === 'function') await image.decode();
+      images.set(key, image);
+    }));
+
+    function rotate(x, y, angle) {
+      ctx.translate(x, y);
+      ctx.rotate(angle);
+      ctx.translate(-x, -y);
+    }
+
+    function scaleY(y, amount) {
+      ctx.translate(0, y);
+      ctx.scale(1, amount);
+      ctx.translate(0, -y);
+    }
+
+    function frame(t, name, {
+      speaking = false, mouth, blink = false, blinkAmount,
+      gazeX = 0, gazeY = 0, hidden = new Set(), solo = ''
+    } = {}) {
+      const pose = manifest.presets[own(manifest.presets, name) ? name : manifest.default];
+      const eyes = manifest.eyes[pose.eyes];
+      gazeX = clamp(gazeX, -1, 1);
+      gazeY = clamp(gazeY, -1, 1);
+      const lid = pose.eyes === rig.closedEyes ? 0 : blink ? 1 :
+        clamp(blinkAmount ?? blinkCurve(t % 3.8 - 3.445));
+      const closedBlend = smooth((lid - .72) / .28);
+      const wave = speaking ? Math.max(0, Math.sin(t * 11.5) * .55 +
+        Math.sin(t * 17.3) * .35 + Math.sin(t * 5.2) * .25) : 0;
+      const mouthKey = own(manifest.mouths, mouth) ? mouth :
+        wave > .22 && pose.mouth !== 'o' ? 'open' : pose.mouth;
+      const visible = new Set([
+        ...manifest.base, ...manifest.arms[pose.arm], ...pose.props, manifest.mouths[mouthKey]
+      ]);
+      if (lid < 1) for (const key of eyes) visible.add(key);
+      const closing = manifest.eyes[rig.closedEyes];
+      if (closedBlend) for (const key of closing) visible.add(key);
+      const drawn = order.filter(key => solo ? key === solo : visible.has(key) && !hidden.has(key));
+      if (effect) {
+        effect.textContent = solo ? '' : manifest.effects[pose.fx] ?? '';
+        effect.hidden = !effect.textContent;
+        effect.dataset.fx = pose.fx;
+      }
+
+      const unit = size / 768;
+      const body = Math.sin(t * 2.1) * 2.46 * unit;
+      const headX = gazeX * 5 * unit;
+      const headY = body + (Math.sin(t * 1.4) * 1.3 + gazeY * 3.5) * unit;
+      const headRotation = Math.sin(t * 1.45) * .015 + gazeX * .032;
+      const followsPupil = eyes.includes(rig.iris) && eyes.includes(rig.sclera);
+      ctx.clearRect(0, 0, size, size);
+
+      for (const key of drawn) {
+        const image = images.get(key);
+        if (!image) continue;
+        if (solo) {
+          ctx.drawImage(image, 0, 0, size, size);
+          continue;
+        }
+        ctx.save();
+        const joint = rig.joints[key];
+        if (rig.bodyLayers.includes(key)) {
+          ctx.translate(0, body);
+        } else {
+          ctx.translate(headX, headY);
+          rotate(...rig.headPivot, headRotation);
+        }
+        if (joint) rotate(...joint.pivot, Math.sin(t * joint.speed) * joint.swing);
+        if (eyes.includes(key) && pose.eyes !== rig.closedEyes) {
+          scaleY(rig.eyeLine, 1 - .87 * lid);
+          ctx.globalAlpha = 1 - closedBlend;
+        } else if (closing.includes(key) && closedBlend) {
+          ctx.globalAlpha = closedBlend;
+        }
+        if (key === rig.iris && followsPupil) {
+          mask.clearRect(0, 0, size, size);
+          mask.save();
+          mask.drawImage(image, gazeX * rig.gaze[0], gazeY * rig.gaze[1], size, size);
+          // Keep the same aperture even when the inspector hides the sclera layer.
+          mask.globalCompositeOperation = 'destination-in';
+          mask.drawImage(images.get(rig.sclera), 0, 0, size, size);
+          mask.restore();
+          ctx.drawImage(maskCanvas, 0, 0);
+        } else {
+          if (key === manifest.mouths[mouthKey] && wave > .22 && mouth === undefined) {
+            scaleY(rig.mouthLine, .70 + .30 * clamp(wave));
+          }
+          ctx.drawImage(image, 0, 0, size, size);
+        }
+        ctx.restore();
+      }
+      return drawn;
+    }
+
+    return {ready, frame};
+  }
+  return {mount, blinkCurve};
+})();
+</script>
+<script>
+const manifest = {
+  "version": 1,
+  "size": 480,
+  "default": "neutral",
+  "order": ["back_shell", "body", "body_without_left", "body_without_right", "arm_left", "arm_right", "arm_wave", "arm_point", "arm_thumbup", "arm_present", "face", "sclera", "iris", "lash", "closed_eyes", "bright_eyes", "narrow_eyes", "wide_eyes", "brow", "mouth_closed", "mouth_open", "mouth_smirk", "mouth_o", "top_shell", "glasses", "shades", "badge"],
+  "layers": {
+    "back_shell": "parts/back_shell.svg",
+    "body": "parts/body.svg",
+    "body_without_left": "parts/body_without_left.svg",
+    "body_without_right": "parts/body_without_right.svg",
+    "arm_left": "parts/arm_left.svg",
+    "arm_right": "parts/arm_right.svg",
+    "arm_wave": "parts/arm_wave.svg",
+    "arm_point": "parts/arm_point.svg",
+    "arm_thumbup": "parts/arm_thumbup.svg",
+    "arm_present": "parts/arm_present.svg",
+    "face": "parts/face.svg",
+    "sclera": "parts/sclera.svg",
+    "iris": "parts/iris.svg",
+    "lash": "parts/lash.svg",
+    "closed_eyes": "parts/closed_eyes.svg",
+    "bright_eyes": "parts/bright_eyes.svg",
+    "narrow_eyes": "parts/narrow_eyes.svg",
+    "wide_eyes": "parts/wide_eyes.svg",
+    "brow": "parts/brow.svg",
+    "mouth_closed": "parts/mouth_closed.svg",
+    "mouth_open": "parts/mouth_open.svg",
+    "mouth_smirk": "parts/mouth_smirk.svg",
+    "mouth_o": "parts/mouth_o.svg",
+    "top_shell": "parts/top_shell.svg",
+    "glasses": "parts/glasses.svg",
+    "shades": "parts/shades.svg",
+    "badge": "parts/badge.svg"
+  },
+  "base": ["back_shell", "face", "brow", "top_shell"],
+  "eyes": {"normal": ["sclera", "iris", "lash"], "happy_closed": ["closed_eyes"], "bright": ["bright_eyes"], "narrow": ["narrow_eyes"], "wide": ["wide_eyes"]},
+  "mouths": {"closed": "mouth_closed", "open": "mouth_open", "smirk": "mouth_smirk", "o": "mouth_o"},
+  "arms": {"idle": ["body", "arm_left", "arm_right"], "wave": ["body_without_right", "arm_left", "arm_wave"], "point": ["body_without_right", "arm_left", "arm_point"], "thumbup": ["body_without_right", "arm_left", "arm_thumbup"], "present": ["body_without_left", "arm_present", "arm_right"]},
+  "effects": {"sparkle": "✦", "note": "♪", "question": "?", "sweat": "◈", "bang": "!"},
+  "presets": {
+    "greet": {"label": "打招呼", "eyes": "happy_closed", "mouth": "open", "arm": "wave", "props": [], "fx": "sparkle"},
+    "neutral": {"label": "平常", "eyes": "normal", "mouth": "closed", "arm": "idle", "props": [], "fx": "none"},
+    "excited": {"label": "兴奋", "eyes": "bright", "mouth": "open", "arm": "thumbup", "props": [], "fx": "sparkle"},
+    "explain": {"label": "讲解", "eyes": "normal", "mouth": "open", "arm": "point", "props": [], "fx": "note"},
+    "present": {"label": "展示", "eyes": "normal", "mouth": "closed", "arm": "present", "props": [], "fx": "none"},
+    "focus": {"label": "专注", "eyes": "normal", "mouth": "closed", "arm": "idle", "props": ["glasses"], "fx": "none"},
+    "skeptical": {"label": "怀疑", "eyes": "narrow", "mouth": "closed", "arm": "idle", "props": ["glasses"], "fx": "question"},
+    "tease": {"label": "调侃", "eyes": "narrow", "mouth": "smirk", "arm": "idle", "props": ["shades"], "fx": "sweat"},
+    "amused": {"label": "偷笑", "eyes": "narrow", "mouth": "smirk", "arm": "idle", "props": [], "fx": "sparkle"},
+    "surprised": {"label": "惊讶", "eyes": "wide", "mouth": "o", "arm": "idle", "props": [], "fx": "bang"},
+    "awkward": {"label": "尴尬", "eyes": "happy_closed", "mouth": "closed", "arm": "present", "props": [], "fx": "sweat"},
+    "cool": {"label": "冷静", "eyes": "narrow", "mouth": "closed", "arm": "idle", "props": ["shades"], "fx": "none"},
+    "celebrate": {"label": "庆祝", "eyes": "bright", "mouth": "open", "arm": "thumbup", "props": ["badge"], "fx": "sparkle"},
+    "farewell": {"label": "道别", "eyes": "happy_closed", "mouth": "smirk", "arm": "wave", "props": ["badge"], "fx": "note"}
+  },
+  "rig": {
+    "headPivot": [240, 268],
+    "eyeLine": 204,
+    "mouthLine": 282,
+    "gaze": [12, 8],
+    "sclera": "sclera",
+    "iris": "iris",
+    "closedEyes": "happy_closed",
+    "bodyLayers": ["body", "body_without_left", "body_without_right", "arm_left", "arm_right", "arm_wave", "arm_point", "arm_thumbup", "arm_present"],
+    "joints": {"back_shell": {"pivot": [240, 180], "speed": 1.7, "swing": 0.022}, "top_shell": {"pivot": [240, 142], "speed": 2.1, "swing": 0.035}, "arm_wave": {"pivot": [305, 337], "speed": 7.2, "swing": 0.091}, "arm_point": {"pivot": [305, 337], "speed": 4.5, "swing": 0.03}, "arm_thumbup": {"pivot": [305, 337], "speed": 5, "swing": 0.035}, "arm_present": {"pivot": [175, 337], "speed": 3, "swing": 0.045}}
+  }
+};
+
+// Each SVG fragment occupies the same coordinate system as the assembled rig.
+const shapes = {
+  "back_shell": "<path d=\"M115 250 Q95 90 240 55 Q385 90 365 250 L330 390 L150 390Z\" fill=\"#6b4d86\"/>",
+  "body": "<path d=\"M150 315 Q240 275 330 315 L360 464H120Z\" fill=\"#507aa3\"/><path d=\"M133 415h214l13 49H120Z\" fill=\"#d9b15e\"/>",
+  "body_without_left": "<path d=\"M175 315 Q240 280 330 315 L360 464H132L175 354Z\" fill=\"#507aa3\"/><path d=\"M167 415h180l13 49H132Z\" fill=\"#d9b15e\"/>",
+  "body_without_right": "<path d=\"M150 315 Q240 280 305 315 L305 354L348 464H120Z\" fill=\"#507aa3\"/><path d=\"M133 415h180l35 49H120Z\" fill=\"#d9b15e\"/>",
+  "arm_left": "<path d=\"M150 300 Q90 350 72 430 Q75 450 95 442 Q135 390 190 350Z\" fill=\"#507aa3\" stroke=\"#2e4e70\" stroke-width=\"8\"/>",
+  "arm_right": "<path d=\"M330 300 Q390 350 408 430 Q405 450 385 442 Q345 390 290 350Z\" fill=\"#507aa3\" stroke=\"#2e4e70\" stroke-width=\"8\"/>",
+  "arm_wave": "<path d=\"M296 311 Q362 297 387 201 L392 148 Q397 130 415 139 Q440 153 418 238 Q403 314 320 362 Q298 368 287 347 Q282 326 296 311Z\" fill=\"#507aa3\"/>",
+  "arm_point": "<path d=\"M295 311 Q365 293 410 266 L449 266 Q470 277 452 291 L322 360 Q296 374 288 346 Q282 328 295 311Z\" fill=\"#507aa3\"/>",
+  "arm_thumbup": "<path d=\"M295 311 Q355 295 391 233 L397 178 Q403 158 420 171 L417 215 Q437 207 451 226 Q474 250 437 274 L325 359 Q301 377 288 347 Q282 330 295 311Z\" fill=\"#507aa3\"/>",
+  "arm_present": "<path d=\"M184 311 Q118 300 85 256 L45 253 Q20 253 25 234 L80 230 Q127 232 193 317 Q204 339 191 355 Q165 370 151 354Z\" fill=\"#507aa3\"/>",
+  "face": "<ellipse cx=\"240\" cy=\"225\" rx=\"125\" ry=\"145\" fill=\"#f1c5a5\" stroke=\"#693f50\" stroke-width=\"7\"/>",
+  "sclera": "<ellipse cx=\"195\" cy=\"205\" rx=\"32\" ry=\"22\" fill=\"white\"/><ellipse cx=\"285\" cy=\"205\" rx=\"32\" ry=\"22\" fill=\"white\"/>",
+  "iris": "<circle cx=\"195\" cy=\"205\" r=\"13\" fill=\"#3d7e9b\"/><circle cx=\"285\" cy=\"205\" r=\"13\" fill=\"#3d7e9b\"/><circle cx=\"191\" cy=\"201\" r=\"4\" fill=\"white\"/><circle cx=\"281\" cy=\"201\" r=\"4\" fill=\"white\"/>",
+  "lash": "<path d=\"M160 190Q195 168 230 190M250 190Q285 168 320 190\" fill=\"none\" stroke=\"#693f50\" stroke-width=\"8\"/>",
+  "closed_eyes": "<path d=\"M165 205q30 22 60 0M255 205q30 22 60 0\" fill=\"none\" stroke=\"#693f50\" stroke-width=\"8\"/>",
+  "bright_eyes": "<path d=\"M162 195Q195 155 228 195M252 195Q285 155 318 195\" fill=\"none\" stroke=\"#693f50\" stroke-width=\"9\"/>",
+  "narrow_eyes": "<path d=\"M165 205Q195 190 225 205M255 205Q285 190 315 205\" fill=\"none\" stroke=\"#693f50\" stroke-width=\"9\"/>",
+  "wide_eyes": "<ellipse cx=\"195\" cy=\"205\" rx=\"36\" ry=\"31\" fill=\"white\" stroke=\"#693f50\" stroke-width=\"7\"/><ellipse cx=\"285\" cy=\"205\" rx=\"36\" ry=\"31\" fill=\"white\" stroke=\"#693f50\" stroke-width=\"7\"/>",
+  "brow": "<path d=\"M165 157q30-20 60 0M255 157q30-20 60 0\" fill=\"none\" stroke=\"#693f50\" stroke-width=\"8\"/>",
+  "mouth_closed": "<path d=\"M220 278q20 8 40 0\" fill=\"none\" stroke=\"#693f50\" stroke-width=\"7\"/>",
+  "mouth_open": "<ellipse cx=\"240\" cy=\"282\" rx=\"25\" ry=\"18\" fill=\"#8b4052\"/>",
+  "mouth_smirk": "<path d=\"M215 278q30 20 55-5\" fill=\"none\" stroke=\"#693f50\" stroke-width=\"7\"/>",
+  "mouth_o": "<ellipse cx=\"240\" cy=\"282\" rx=\"15\" ry=\"24\" fill=\"#8b4052\"/>",
+  "top_shell": "<path d=\"M120 155Q155 45 240 60Q325 45 360 155Q300 115 240 135Q180 115 120 155Z\" fill=\"#8a5d9b\"/>",
+  "glasses": "<g fill=\"none\" stroke=\"#3b485a\" stroke-width=\"6\"><circle cx=\"195\" cy=\"205\" r=\"34\"/><circle cx=\"285\" cy=\"205\" r=\"34\"/><path d=\"M229 205h22\"/></g>",
+  "shades": "<path d=\"M158 184h74l-9 39h-56ZM248 184h74l-9 39h-56Z\" fill=\"#334052\" opacity=\".9\"/><path d=\"M232 200h16\" stroke=\"#334052\" stroke-width=\"7\"/>",
+  "badge": "<circle cx=\"335\" cy=\"125\" r=\"20\" fill=\"#e3a946\"/><path d=\"M335 111v28M321 125h28\" stroke=\"white\" stroke-width=\"5\"/>"
+};
+const sources = Object.fromEntries(manifest.order.map(key => {
+  const shape = shapes[key];
+  const image = new Image();
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="480" viewBox="0 0 480 480">${shape}</svg>`;
+  image.src = shape ? 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg) : manifest.layers[key];
+  return [key, image];
+}));
+
+const byId = id => document.getElementById(id);
+const root = byId('rig');
+const canvas = root.querySelector('canvas');
+const host = window.LayeredRig.mount(root, manifest, sources);
+const preset = byId('preset');
+const solo = byId('solo');
+const tiles = byId('exploded');
+const hidden = new Set();
+const checks = new Map();
+for (const [key, pose] of Object.entries(manifest.presets)) preset.add(new Option(pose.label, key));
+preset.value = manifest.default;
+for (const key of manifest.order) {
+  solo.add(new Option(key, key));
+  const label = document.createElement('label');
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.checked = true;
+  input.onchange = () => {
+    if (input.checked) hidden.delete(key);
+    else hidden.add(key);
+    draw(performance.now());
+  };
+  label.append(input, ' ', key);
+  byId('layers').append(label);
+  checks.set(key, {input, label});
+}
+
+let playing = true, overview = false, loaded = false;
+let time = 0, previous = null, blinkAt = -Infinity;
+let gazeX = 0, gazeY = 0, targetX = 0, targetY = 0, layerSignature = null, tileSignature = null;
+const unit = value => Math.max(-1, Math.min(1, value));
+document.addEventListener('pointermove', event => {
+  if (overview) return;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  targetX = unit(((event.clientX - rect.left) / rect.width - .5) * 2.4);
+  targetY = unit(((event.clientY - rect.top) / rect.height - manifest.rig.eyeLine / manifest.size) * 3);
+});
+
+function layerTiles(keys) {
+  const signature = keys.join('|');
+  if (signature === tileSignature) return;
+  tileSignature = signature;
+  tiles.replaceChildren(...keys.map(key => {
+    const tile = document.createElement('figure');
+    const part = document.createElement('canvas');
+    const label = document.createElement('figcaption');
+    const context = part.getContext('2d');
+    const size = manifest.size;
+    part.width = part.height = 160;
+    context.drawImage(sources[key], 0, 0, 160, 160);
+    const joint = manifest.rig.joints[key];
+    if (joint) {
+      const [x, y] = joint.pivot.map(value => value * 160 / size);
+      context.strokeStyle = '#ca302b';
+      context.beginPath();
+      context.moveTo(x - 5, y); context.lineTo(x + 5, y);
+      context.moveTo(x, y - 5); context.lineTo(x, y + 5);
+      context.stroke();
+    }
+    label.textContent = key;
+    tile.className = 'tile';
+    tile.append(part, label);
+    return tile;
+  }));
+}
+
+function draw(now) {
+  if (!loaded || overview) return;
+  const age = (now - blinkAt) / 1000;
+  const active = host.frame(time, preset.value, {
+    speaking: byId('speaking').checked, gazeX, gazeY, hidden, solo: solo.value,
+    blinkAmount: age < .235 ? window.LayeredRig.blinkCurve(age) : undefined
+  });
+  const signature = active.join('|') + ':' + solo.value;
+  if (signature !== layerSignature) {
+    layerSignature = signature;
+    const keys = new Set(active);
+    for (const [key, {input, label}] of checks) {
+      input.disabled = Boolean(solo.value);
+      label.dataset.active = keys.has(key);
+    }
+  }
+  if (!tiles.hidden) {
+    // Hold the pose's nominal layers in this view so blinking and lip motion do not reorder its tiles.
+    const pose = manifest.presets[preset.value];
+    const keys = new Set([...manifest.base, ...manifest.arms[pose.arm], ...pose.props,
+      ...manifest.eyes[pose.eyes], manifest.mouths[pose.mouth]]);
+    layerTiles(solo.value ? [solo.value] : manifest.order.filter(key => keys.has(key) && !hidden.has(key)));
+  }
+}
+
+function selectPreset(name) {
+  preset.value = name;
+  hidden.clear();
+  solo.value = '';
+  for (const {input} of checks.values()) input.checked = true;
+  draw(performance.now());
+}
+
+function switchView(value) {
+  overview = value;
+  byId('single').hidden = value;
+  byId('grid').hidden = !value;
+  byId('inspect').setAttribute('aria-pressed', !value);
+  byId('overview').setAttribute('aria-pressed', value);
+  draw(performance.now());
+}
+
+preset.onchange = () => selectPreset(preset.value);
+solo.onchange = byId('speaking').onchange = () => draw(performance.now());
+byId('blink').onclick = () => { blinkAt = performance.now(); draw(blinkAt); };
+byId('play').onclick = () => {
+  playing = !playing;
+  byId('play').textContent = playing ? '暂停' : '播放';
+};
+byId('inspect').onclick = () => switchView(false);
+byId('overview').onclick = () => switchView(true);
+byId('explode').onclick = () => {
+  tiles.hidden = !tiles.hidden;
+  byId('explode').setAttribute('aria-expanded', !tiles.hidden);
+  draw(performance.now());
+};
+
+host.ready.then(() => {
+  for (const [name, pose] of Object.entries(manifest.presets)) {
+    const button = document.createElement('button');
+    const thumb = document.createElement('canvas');
+    thumb.width = thumb.height = 160;
+    host.frame(0, name);
+    const context = thumb.getContext('2d');
+    context.drawImage(canvas, 0, 0, 160, 160);
+    const symbol = manifest.effects[pose.fx];
+    if (symbol) {
+      context.font = 'bold 16px system-ui';
+      context.fillStyle = '#9b4c23';
+      context.fillText(symbol, 122, 32);
+    }
+    button.append(thumb, pose.label);
+    button.onclick = () => { selectPreset(name); switchView(false); };
+    byId('grid').append(button);
+  }
+  loaded = true;
+  byId('status').hidden = true;
+  draw(performance.now());
+  requestAnimationFrame(tick);
+}).catch(error => {
+  console.error(error);
+  byId('status').textContent = '图层载入失败，请重新打开调试台。';
+});
+
+function tick(now) {
+  const dt = previous === null ? 0 : Math.min(.1, (now - previous) / 1000);
+  previous = now;
+  if (playing && !overview) time += dt;
+  const follow = 1 - Math.exp(-13 * dt);
+  gazeX += (targetX - gazeX) * follow;
+  gazeY += (targetY - gazeY) * follow;
+  draw(now);
+  requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>

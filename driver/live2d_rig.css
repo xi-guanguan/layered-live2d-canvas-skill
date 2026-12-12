@@ -1,0 +1,6 @@
+.layered-rig { position: relative; width: 100%; aspect-ratio: 1; isolation: isolate; container-type: inline-size; }
+.layered-rig canvas { display: block; width: 100%; height: auto; }
+.layered-rig [hidden] { display: none; }
+.rig-effect { position: absolute; right: 13%; top: 15%; pointer-events: none; color: #9b4c23; font: bold 10cqw/1 system-ui, sans-serif; text-shadow: 0 0 .18em #fff2d7; }
+.rig-effect[data-fx="sweat"] { color: #386e98; }
+.rig-effect[data-fx="note"] { color: #3d7262; }
